@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2025 Authors of https://github.com/ash-project/igniter
 # SPDX-FileCopyrightText: 2025 Lee Nussbaum
 # SPDX-FileCopyrightText: 2026 Frank Hunleth
+# SPDX-FileCopyrightText: 2026 Lars Wikman
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -15,7 +16,7 @@ defmodule Mix.Tasks.MdnsLite.Install.Docs do
 
   @spec example() :: String.t()
   def example() do
-    "mix mdns_lite.install --hostname my-hostname"
+    "mix igniter.install mdns_lite --hostname my-hostname"
   end
 
   @spec long_doc() :: String.t()
@@ -23,7 +24,14 @@ defmodule Mix.Tasks.MdnsLite.Install.Docs do
     """
     #{short_doc()}
 
-    Longer explanation of your task
+    This adds the same `:mdns_lite` configuration that `mix nerves.new` generates:
+    the device advertises `<hostname>.local` plus a fixed alias (`nerves.local`
+    by default), and the `ssh`, `sftp-ssh` and `epmd` services.
+
+    The configuration is written to `config/target.exs` when that file exists
+    (a Nerves project) and to `config/config.exs` otherwise. Keys that are
+    already set in `config/config.exs`, `config/target.exs` or
+    `config/runtime.exs` are left alone, so it is safe to run more than once.
 
     ## Example
 
@@ -33,7 +41,11 @@ defmodule Mix.Tasks.MdnsLite.Install.Docs do
 
     ## Options
 
-    * `--hostname my-hostname` - Set the initial hostname for the device (will be advertised as "my-hostname.local", defaults to "nerves.local")
+    * `--hostname my-hostname` - An additional hostname to advertise next to
+      the device's own hostname. `my-hostname` is advertised as
+      "my-hostname.local". Defaults to "nerves" ("nerves.local"). If more than
+      one device is on the network, give each a different name or delete the
+      alias from the generated `:hosts` list.
     """
   end
 end
@@ -71,7 +83,7 @@ if Code.ensure_loaded?(Igniter) do
         # `OptionParser` schema
         schema: [hostname: :string],
         # Default values for the options in the `schema`
-        defaults: [hostname: "nerves"],
+        defaults: [],
         # CLI aliases
         aliases: [],
         # A list of options in the schema that are required
@@ -81,33 +93,36 @@ if Code.ensure_loaded?(Igniter) do
 
     @impl Igniter.Mix.Task
     def igniter(igniter) do
-      if Igniter.exists?(igniter, "config/target.exs") do
-        igniter
-        |> igniter_nerves("target.exs")
-      else
-        igniter
-        |> igniter_nerves("config.exs")
-        |> Igniter.add_notice("""
-        The defaults for `mix mdns_lite.install` are intended for Nerves projects.  Please visit
-        its README at https://mdns-lite.hexdocs.pm/readme.html for an overview of usage.
-        """)
+      hostname = igniter.args.options[:hostname]
+
+      cond do
+        hostname && not (hostname =~ ~r/\A[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\z/) ->
+          Igniter.add_issue(
+            igniter,
+            "Invalid --hostname #{inspect(hostname)}. Expected letters, digits and hyphens."
+          )
+
+        Igniter.exists?(igniter, "config/target.exs") ->
+          igniter_nerves(igniter, "target.exs")
+
+        true ->
+          igniter
+          |> igniter_nerves("config.exs")
+          |> Igniter.add_notice("""
+          The defaults for `mix mdns_lite.install` are intended for Nerves projects.  Please visit
+          its README at https://mdns-lite.hexdocs.pm/readme.html for an overview of usage.
+          """)
       end
     end
 
     @spec igniter_nerves(Igniter.t(), String.t()) :: Igniter.t()
     def igniter_nerves(igniter, config_file) do
       igniter
-      |> Config.configure_new(
+      |> configure_hosts(config_file)
+      |> configure_unless_set(config_file, :ttl, 120)
+      |> configure_unless_set(
         config_file,
-        :mdns_lite,
-        [:host],
-        hostname: igniter.args.options[:hostname]
-      )
-      |> Config.configure_new(config_file, :mdns_lite, [:ttl], 120)
-      |> Config.configure_new(
-        config_file,
-        :mdns_lite,
-        [:services],
+        :services,
         {:code,
          Sourceror.parse_string!("""
            [
@@ -117,6 +132,47 @@ if Code.ensure_loaded?(Igniter) do
            ]
          """)}
       )
+    end
+
+    # `:hostname` advertises the device's own hostname (nerves-<serial> on the
+    # official Nerves systems). The string is a fixed alias for convenience.
+    defp configure_hosts(igniter, config_file) do
+      hostname = igniter.args.options[:hostname]
+
+      cond do
+        configured?(igniter, config_file, :host) ->
+          # `:host` is the deprecated name for `:hosts` and takes precedence over
+          # it, so adding `:hosts` would have no effect.
+          Igniter.add_notice(igniter, """
+          mdns_lite: your config sets the deprecated `:host` option, so `:hosts` was not added.
+          Rename `host:` to `hosts:` in your `config :mdns_lite` to remove the deprecation warning.
+          """)
+
+        hostname && configured?(igniter, config_file, :hosts) ->
+          Igniter.add_warning(
+            igniter,
+            "mdns_lite: `:hosts` is already configured, so --hostname #{hostname} was not applied."
+          )
+
+        true ->
+          configure_unless_set(igniter, config_file, :hosts, [:hostname, hostname || "nerves"])
+      end
+    end
+
+    defp configure_unless_set(igniter, config_file, key, value) do
+      if configured?(igniter, config_file, key) do
+        igniter
+      else
+        Config.configure_new(igniter, config_file, :mdns_lite, [key], value)
+      end
+    end
+
+    # target.exs is imported by config.exs, and runtime.exs overrides both, so a
+    # value in any of them counts as the user's choice.
+    defp configured?(igniter, config_file, key) do
+      [config_file, "config.exs", "target.exs", "runtime.exs"]
+      |> Enum.uniq()
+      |> Enum.any?(&Config.configures_key?(igniter, &1, :mdns_lite, key))
     end
   end
 else
